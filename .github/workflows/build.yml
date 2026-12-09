@@ -17,17 +17,9 @@ on:
         type: boolean
         default: true
       windows:
-        description: 'Windows (instalador + portátil)'
+        description: 'Windows (instalador)'
         type: boolean
         default: true
-      macos:
-        description: 'macOS (.dmg) — mais lento'
-        type: boolean
-        default: false
-      linux:
-        description: 'Linux (AppImage)'
-        type: boolean
-        default: false
       novidades:
         description: 'O que mudou (separa cada ponto com ;). Vazio = usa as mensagens dos commits desde a última versão'
         type: string
@@ -60,7 +52,6 @@ jobs:
     outputs:
       n: ${{ steps.v.outputs.n }}
       desktop: ${{ steps.m.outputs.desktop }}
-      matrix: ${{ steps.m.outputs.matrix }}
     steps:
       - name: Próximo número (a seguir à última Release, rascunhos incluídos)
         id: v
@@ -78,27 +69,13 @@ jobs:
         env:
           ANDROID: ${{ inputs.android }}
           WIN: ${{ inputs.windows }}
-          MAC: ${{ inputs.macos }}
-          LIN: ${{ inputs.linux }}
         run: |
           set -e
-          items=()
-          if [ "$WIN" = "true" ]; then
-            items+=('{"name":"Windows","os":"windows-latest","args":"--win","files":"release/*.exe release/latest.yml release/*.blockmap"}')
-          fi
-          if [ "$MAC" = "true" ]; then
-            items+=('{"name":"macOS","os":"macos-latest","args":"--mac","files":"release/*.dmg"}')
-          fi
-          if [ "$LIN" = "true" ]; then
-            items+=('{"name":"Linux","os":"ubuntu-latest","args":"--linux","files":"release/*.AppImage release/latest-linux.yml"}')
-          fi
-          if [ "${#items[@]}" -eq 0 ] && [ "$ANDROID" != "true" ]; then
+          if [ "$WIN" != "true" ] && [ "$ANDROID" != "true" ]; then
             echo "::error::Escolhe pelo menos uma plataforma."
             exit 1
           fi
-          if [ "${#items[@]}" -gt 0 ]; then echo "desktop=true" >> "$GITHUB_OUTPUT"; else echo "desktop=false" >> "$GITHUB_OUTPUT"; fi
-          joined=$(IFS=,; echo "${items[*]}")
-          echo "matrix={\"include\":[${joined}]}" >> "$GITHUB_OUTPUT"
+          echo "desktop=$WIN" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------- 1. Release em rascunho
   prepare:
@@ -122,8 +99,6 @@ jobs:
           V: 0.1.${{ needs.versao.outputs.n }}
           ANDROID: ${{ inputs.android }}
           WIN: ${{ inputs.windows }}
-          MAC: ${{ inputs.macos }}
-          LIN: ${{ inputs.linux }}
         run: |
           SHA=$(git rev-parse HEAD)
           {
@@ -141,9 +116,7 @@ jobs:
             echo
             echo "## Transferir"
             [ "$ANDROID" = "true" ] && echo "- Android: UnlockifyHub-android.apk"
-            [ "$WIN" = "true" ] && echo "- Windows: Unlockify.Hub-Setup-$V.exe (ou a versão Portatil)"
-            [ "$LIN" = "true" ] && echo "- Linux: Unlockify.Hub-$V.AppImage"
-            [ "$MAC" = "true" ] && echo "- macOS: Unlockify.Hub-$V.dmg"
+            [ "$WIN" = "true" ] && echo "- Windows: Unlockify.Hub-Setup-$V.exe"
             echo
             echo "<!-- commit: $SHA -->"
           } > notas.md
@@ -156,17 +129,15 @@ jobs:
           gh release create "$TAG" --repo "$RELEASES_REPO" --draft --target main \
             --title "Unlockify.Hub 0.1.${{ needs.versao.outputs.n }}" --notes-file notas.md
 
-  # ---------------------------------------------------------------- PC (Electron)
+  # ---------------------------------------------------------------- PC (Rust + Tauri)
   desktop:
-    name: Desktop (${{ matrix.name }})
+    name: Desktop (Windows)
     needs: [versao, prepare]
     if: ${{ !cancelled() && needs.versao.result == 'success' && needs.versao.outputs.desktop == 'true' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     env:
       TAG: v0.1.${{ needs.versao.outputs.n }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.versao.outputs.matrix) }}
+      V: 0.1.${{ needs.versao.outputs.n }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -176,36 +147,37 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - name: Versão 0.1.${{ needs.versao.outputs.n }}
-        run: npm version 0.1.${{ needs.versao.outputs.n }} --no-git-tag-version --allow-same-version
+        run: npm version ${{ env.V }} --no-git-tag-version --allow-same-version
       - run: npm install
-      - run: npm run build
-      - run: npm run build:electron
-      - name: Gerar ícone da app (build/icon.png)
-        run: node scripts/make-icons.mjs
-      - name: Empacotar com electron-builder
-        run: npx electron-builder ${{ matrix.args }} --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: false
+      # compila a página (npm run build) e o Rust, e cria o instalador NSIS
+      - run: npx tauri build
+      - name: Nome do instalador
+        shell: bash
+        run: |
+          mkdir -p release
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe "release/Unlockify.Hub-Setup-$V.exe"
+          ls -la release
       - name: Enviar para a Release (rascunho)
         if: ${{ inputs.publicar }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        run: |
-          shopt -s nullglob
-          files=(${{ matrix.files }})
-          ls -la "${files[@]}"
-          gh release upload "$TAG" "${files[@]}" --repo "$RELEASES_REPO" --clobber
+        run: gh release upload "$TAG" release/*.exe --repo "$RELEASES_REPO" --clobber
       # Sem publicar: fica como artefacto 1 dia. ATENÇÃO: neste repositório público os artefactos são visíveis a quem tiver conta GitHub.
       - if: ${{ !inputs.publicar }}
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ matrix.name }}
-          path: release/*.*
+          name: desktop-windows
+          path: release/*.exe
           retention-days: 1
 
-  # ---------------------------------------------------------------- Android (Capacitor)
+  # ---------------------------------------------------------------- Android (Rust + Tauri)
+  # O projeto Android está no repositório da app (src-tauri/gen/android). Mesma chave de assinatura de sempre.
   android:
     name: Android (APK)
     needs: [versao, prepare]
@@ -213,6 +185,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TAG: v0.1.${{ needs.versao.outputs.n }}
+      V: 0.1.${{ needs.versao.outputs.n }}
+      N: ${{ needs.versao.outputs.n }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -222,57 +196,61 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Versão 0.1.${{ needs.versao.outputs.n }}
-        run: npm version 0.1.${{ needs.versao.outputs.n }} --no-git-tag-version --allow-same-version
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
+      # telemóveis reais (64 e 32 bits)
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android
+      - name: NDK do Android
+        run: |
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+      - name: Versão 0.1.${{ needs.versao.outputs.n }}
+        run: npm version "$V" --no-git-tag-version --allow-same-version
+      - name: Número da versão (versionCode)
+        run: |
+          node -e "
+            const fs = require('fs');
+            const f = 'src-tauri/tauri.conf.json';
+            const c = JSON.parse(fs.readFileSync(f, 'utf8'));
+            c.bundle.android = { ...(c.bundle.android || {}), versionCode: Number(process.env.N) };
+            fs.writeFileSync(f, JSON.stringify(c, null, 2));
+            console.log('versionCode', c.bundle.android.versionCode);
+          "
       - run: npm install
-      - run: npm run build
-      # O projeto Android é sempre criado de novo (Capacitor 8 = Android 16 / API 36).
-      - name: Criar o projeto Android
-        run: |
-          rm -rf android
-          npx cap add android
-          grep -n "targetSdkVersion\|compileSdkVersion" android/variables.gradle
-      - name: Número da versão (aumenta a cada compilação)
-        run: |
-          f=android/app/build.gradle
-          sed -E -i "s/versionCode( =)? [0-9]+/versionCode\1 ${{ needs.versao.outputs.n }}/; s/versionName( =)? \"[^\"]*\"/versionName\1 \"0.1.${{ needs.versao.outputs.n }}\"/" "$f"
-          grep -n "versionCode\|versionName" "$f"
-      - name: Nome da app no Android
-        run: |
-          f=android/app/src/main/res/values/strings.xml
-          sed -i 's#<string name="app_name">[^<]*</string>#<string name="app_name">Unlockify.Hub</string>#; s#<string name="title_activity_main">[^<]*</string>#<string name="title_activity_main">Unlockify.Hub</string>#' "$f"
-          grep -n "app_name\|title_activity_main" "$f"
-      - name: Registar unlockify://auth (volta do "Entrar com Xbox")
-        run: node scripts/android-deeplink.mjs
-      - name: Gerar os ícones e o ecrã de arranque
-        run: |
-          node scripts/make-icons.mjs
-          npx capacitor-assets generate --android
-      - run: npx cap sync android
+      - name: Ícones da app
+        run: node scripts/make-icons.mjs
       - name: Compilar APK
-        working-directory: android
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          chmod +x ./gradlew
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-            echo "::notice title=SHA-256 da chave de assinatura::$(keytool -list -v -keystore "$RUNNER_TEMP/release.keystore" -storepass "$KS_PASS" -alias "$KS_ALIAS" | grep -m1 'SHA256:' | sed 's/.*SHA256: //')"
-            SIGN="-Pandroid.injected.signing.store.file=$RUNNER_TEMP/release.keystore -Pandroid.injected.signing.store.password=$KS_PASS -Pandroid.injected.signing.key.alias=$KS_ALIAS -Pandroid.injected.signing.key.password=$KS_PASS"
-            ./gradlew assembleRelease $SIGN
-            cp app/build/outputs/apk/release/app-release.apk ../UnlockifyHub-android.apk
-            rm -f "$RUNNER_TEMP/release.keystore"
-          else
+          OUT=src-tauri/gen/android/app/build/outputs/apk
+          if [ -z "$KS_B64" ]; then
             echo "::error::Sem ANDROID_KEYSTORE_BASE64 neste repositório: um APK de debug NÃO se instala por cima da versão assinada. Copia os Secrets primeiro."
             exit 1
           fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "::notice title=SHA-256 da chave de assinatura::$(keytool -list -v -keystore "$RUNNER_TEMP/release.keystore" -storepass "$KS_PASS" -alias "$KS_ALIAS" | grep -m1 'SHA256:' | sed 's/.*SHA256: //')"
+          # lidos pelo src-tauri/gen/android/app/build.gradle.kts
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          export ANDROID_KEYSTORE_PASSWORD="$KS_PASS"
+          export ANDROID_KEY_ALIAS="$KS_ALIAS"
+          npx tauri android build --apk --target aarch64 --target armv7
+          APK=$(find "$OUT" -name '*release*.apk' ! -name '*unsigned*' | head -1)
+          [ -n "$APK" ] || { echo "::error::APK assinada não encontrada"; find "$OUT" -name '*.apk'; exit 1; }
+          cp "$APK" UnlockifyHub-android.apk
+          rm -f "$RUNNER_TEMP/release.keystore"
+          ls -la UnlockifyHub-android.apk
       - name: Enviar para a Release (rascunho)
         if: ${{ inputs.publicar }}
         env:
