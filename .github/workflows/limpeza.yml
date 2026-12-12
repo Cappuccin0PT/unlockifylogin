@@ -1,0 +1,98 @@
+name: Limpeza (releases e builds)
+
+# ESTE FICHEIRO É PARA O REPOSITÓRIO PÚBLICO unlockifylogin (em .github/workflows/limpeza.yml).
+# Corre só à mão: Actions -> Limpeza (releases e builds) -> Run workflow.
+# 1. Apaga as Releases antigas deste repositório (e as tags delas), ficando as mais recentes.
+#    A última versão publicada NUNCA é apagada (é por ela que a app procura atualizações).
+# 2. Apaga o histórico de execuções dos workflows deste repositório (ex.: "Dicas — publicar servidor",
+#    "Dicas — backup diário", GitHub Pages), ficando as mais recentes.
+# Para ver o que seria apagado sem apagar nada, marca "Só mostrar".
+on:
+  workflow_dispatch:
+    inputs:
+      confirmar:
+        description: 'Escreve LIMPAR para confirmar (o que for apagado não volta)'
+        type: string
+        required: true
+      so_mostrar:
+        description: 'Só mostrar o que seria apagado (não apaga nada)'
+        type: boolean
+        default: false
+      manter_releases:
+        description: 'Releases a manter (as mais recentes, além da última publicada)'
+        type: number
+        default: 3
+      manter_execucoes:
+        description: 'Execuções de workflows a manter (as mais recentes)'
+        type: number
+        default: 5
+
+# o token automático deste repositório chega: não é preciso nenhum Secret
+permissions:
+  contents: write # apagar Releases e tags
+  actions: write # apagar execuções
+
+jobs:
+  limpar:
+    name: Limpar
+    runs-on: ubuntu-latest
+    if: inputs.confirmar == 'LIMPAR'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      DRY: ${{ inputs.so_mostrar }}
+      KEEP_REL: ${{ inputs.manter_releases }}
+      KEEP_RUNS: ${{ inputs.manter_execucoes }}
+    steps:
+      - name: Apagar Releases antigas
+        run: |
+          latest=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null || true)
+          echo "Última versão publicada (fica sempre): ${latest:-nenhuma}"
+          # todas as Releases, da mais recente para a mais antiga
+          gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | "\(.created_at) \(.tag_name) \(.draft)"' | sort -r > rels.txt
+          total=$(wc -l < rels.txt)
+          echo "Releases: $total (a manter: $KEEP_REL + a última publicada)"
+          i=0; gone=0
+          while read -r when tag draft; do
+            i=$((i + 1))
+            [ "$tag" = "$latest" ] && { echo "  fica $tag (última publicada)"; continue; }
+            [ "$i" -le "$KEEP_REL" ] && { echo "  fica $tag"; continue; }
+            if [ "$DRY" = "true" ]; then
+              echo "  (só mostrar) apagaria $tag  $when$( [ "$draft" = "true" ] && echo '  [rascunho]')"
+            else
+              gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag && echo "  apagada $tag" \
+                || echo "::warning::não foi possível apagar a Release $tag"
+            fi
+            gone=$((gone + 1))
+          done < rels.txt
+          echo "::notice title=Releases::$gone apagadas (ou a apagar), $((total - gone)) mantidas"
+
+      - name: Apagar execuções antigas dos workflows
+        env:
+          ME: ${{ github.run_id }}
+        run: |
+          gh api --paginate "repos/$REPO/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status == "completed") | "\(.id) \(.created_at) \(.name)"' \
+            | grep -v "^$ME " | sort -k2 -r > runs.txt || true
+          total=$(wc -l < runs.txt)
+          echo "Execuções terminadas: $total (a manter: $KEEP_RUNS)"
+          tail -n +$((KEEP_RUNS + 1)) runs.txt | while read -r id when name; do
+            if [ "$DRY" = "true" ]; then
+              echo "  (só mostrar) apagaria $id  $when  $name"
+            else
+              gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null && echo "  apagada $id  $when  $name" \
+                || echo "::warning::não foi possível apagar a execução $id"
+            fi
+          done
+          kept=$(( total < KEEP_RUNS ? total : KEEP_RUNS ))
+          echo "::notice title=Execuções::$((total - kept)) apagadas (ou a apagar), $kept mantidas"
+
+  aviso:
+    name: Sem confirmação
+    runs-on: ubuntu-latest
+    if: inputs.confirmar != 'LIMPAR'
+    steps:
+      - run: |
+          echo "::error::Não apaguei nada: para confirmar, escreve LIMPAR no campo 'confirmar'."
+          exit 1
